@@ -1,0 +1,70 @@
+name: IP Signals - scheduled pipeline run
+
+# Task #24: this replaces the old n8n/Render automation. GitHub-hosted runners
+# have normal internet access (unlike the Cowork sandbox this was developed
+# in, which is network-restricted), so this is where Gemini/SerpApi/Supabase
+# calls actually work unattended.
+#
+# Before this can run successfully, four repo secrets must be set under
+# Settings -> Secrets and variables -> Actions -> New repository secret:
+#   GOOGLE_API_KEY
+#   SERPAPI_API_KEY
+#   SUPABASE_URL
+#   SUPABASE_SERVICE_KEY
+# (same four values already in your local .env file - never commit .env itself)
+
+on:
+  schedule:
+    # Every Monday at 09:00 UTC. Adjust to taste - cron is UTC, not local time.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    # Lets you trigger a run manually from the Actions tab, with the CSV and
+    # limit chosen at run time instead of being hardcoded.
+    inputs:
+      csv_path:
+        description: "Which buyer-world CSV to run"
+        required: true
+        default: "buyer_world_1.csv"
+        type: choice
+        options:
+          - buyer_world_1.csv
+          - buyer_world_2.csv
+          - buyer_world_3.csv
+      limit:
+        description: "Max companies to process this run"
+        required: true
+        default: "5"
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install google-adk requests duckdb
+
+      - name: Run pipeline (scheduled run)
+        if: github.event_name == 'schedule'
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python agent_pipeline.py buyer_world_1.csv --limit 5
+
+      - name: Run pipeline (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python agent_pipeline.py "${{ github.event.inputs.csv_path }}" --limit "${{ github.event.inputs.limit }}"

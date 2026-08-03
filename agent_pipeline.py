@@ -3,13 +3,22 @@ IP Signals - weekly identify pipeline (Google ADK agent version)
 
 This replaces the old pipeline.py's fixed step-by-step script with an actual
 agent: one Gemini-backed google.adk Agent that decides, per company, what to
-research and when it has enough evidence to save a result. It is given two
+research and when it has enough evidence to save a result. It is given three
 tools and chooses how to use them:
 
-  - search_web      a plain Python function tool that calls SerpApi's Google
-                    Search API - the agent decides what to search for, both
-                    for trigger-signal research and for finding a named buyer
-  - save_signal     writes the final company + signal rows to Supabase
+  - search_web                  a plain Python function tool that calls
+                                SerpApi's Google Search API - the agent
+                                decides what to search for, both for
+                                trigger-signal research and for finding a
+                                named buyer
+  - search_companies_database   discovery tool - queries a local offline
+                                DuckDB database (companies.duckdb, ~17M
+                                companies) by industry/employee size/country
+                                to find NEW candidate companies, rather than
+                                only researching companies from a manually
+                                exported Apollo CSV
+  - save_signal                 writes the final company + signal rows to
+                                Supabase
 
 Note on search_web vs. ADK's built-in google_search tool: this script used to
 use ADK's built-in google_search (Gemini's own Search grounding). That was
@@ -46,7 +55,7 @@ Requires these environment variables to already be set in your terminal:
   SUPABASE_SERVICE_KEY     the "secret" key (server-side only)
 
 Install dependencies first:
-  pip install google-adk requests
+  pip install google-adk requests duckdb
 
 Usage:
   python agent_pipeline.py path/to/apollo_export.csv --limit 3
@@ -59,10 +68,38 @@ import time
 import asyncio
 import argparse
 import requests
+import duckdb
 
 from google.adk import Agent, Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+
+
+def _load_env_file(path):
+    """Minimal, dependency-free .env loader. Deliberately not using the
+    python-dotenv package here: PyPI has two different packages that both
+    install a module literally named `dotenv` ("python-dotenv", which we
+    want, and an older unrelated package just called "dotenv") - if the
+    wrong one ends up installed it imports without error but silently does
+    NOT set the environment variables, which is a confusing failure mode.
+    This avoids that ambiguity entirely."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+# Load key=value pairs from a .env file sitting next to this script, so you
+# don't have to manually set them in your terminal every time.
+_load_env_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 # ADK's Gemini backend looks for GOOGLE_API_KEY specifically. Accept
 # GEMINI_API_KEY too since that's the name used elsewhere in this project.
@@ -234,6 +271,164 @@ def search_web(query: str) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Company discovery tool (task #28) - queries a local offline DuckDB database
+# of ~17M companies (BigPicture's LinkedIn-derived firmographic dataset,
+# ingested by ingest_companies_duckdb.py) so the agent can find NEW candidate
+# companies on its own, instead of being limited to whatever was manually
+# exported into an Apollo CSV. companies.duckdb must sit next to this script.
+# ---------------------------------------------------------------------------
+COMPANIES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "companies.duckdb")
+
+_companies_db_con = None
+
+
+def _get_companies_db():
+    global _companies_db_con
+    if _companies_db_con is None:
+        if not os.path.exists(COMPANIES_DB_PATH):
+            return None
+        _companies_db_con = duckdb.connect(COMPANIES_DB_PATH, read_only=True)
+    return _companies_db_con
+
+
+def _query_companies_db(industry_keywords, employee_min, employee_max, country, limit=25, require_website=False):
+    """Shared query logic behind search_companies_database (the agent-facing
+    tool) and discover_candidates (the Python-controlled discovery->research
+    loop below). Returns a list of dicts, or None if the DB isn't available.
+    """
+    con = _get_companies_db()
+    if con is None:
+        return None
+
+    clauses = []
+    params = []
+
+    if industry_keywords:
+        keywords = [k.strip().lower() for k in industry_keywords.split(",") if k.strip()]
+        if keywords:
+            or_clauses = []
+            for kw in keywords:
+                or_clauses.append("industry LIKE ?")
+                params.append(f"%{kw}%")
+            clauses.append("(" + " OR ".join(or_clauses) + ")")
+
+    if employee_min:
+        clauses.append("(employee_max >= ? OR employee_max IS NULL)")
+        params.append(employee_min)
+    if employee_max:
+        clauses.append("employee_min <= ?")
+        params.append(employee_max)
+    if country:
+        clauses.append("country_code = ?")
+        params.append(country.strip().upper())
+    if require_website:
+        clauses.append("website IS NOT NULL AND website != ''")
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    query = f"""
+        SELECT name, website, industry, employee_min, employee_max, country_code
+        FROM companies
+        {where_sql}
+        LIMIT {int(limit)}
+    """
+    rows = con.execute(query, params).fetchall()
+    return [
+        {
+            "name": name,
+            "website": website,
+            "industry": industry,
+            "employee_min": emin,
+            "employee_max": emax,
+            "country_code": cc,
+        }
+        for name, website, industry, emin, emax, cc in rows
+    ]
+
+
+def search_companies_database(industry_keywords: str, employee_min: int, employee_max: int, country: str) -> str:
+    """Search a local offline database of ~17M companies to DISCOVER new
+    candidate companies to research - use this when you need to find companies
+    matching certain firmographics, as opposed to search_web, which researches
+    a company you already have in hand.
+
+    This is a firmographic filter only (industry text, employee size range,
+    country) - it tells you nothing about IP/AI trigger signals. After getting
+    candidates back from this tool, still use search_web on each one to check
+    for an actual signal before calling save_signal.
+
+    Args:
+        industry_keywords: free-text keywords to match against each company's
+            industry field, e.g. "media" or "software". Case-insensitive
+            substring match. Comma-separate multiple keywords to match ANY of
+            them, e.g. "media,entertainment,broadcasting". Pass empty string
+            for no industry filter.
+        employee_min: minimum employee count to include, or 0 for no minimum.
+        employee_max: maximum employee count to include, or 0 for no maximum.
+        country: two-letter country code to filter to, e.g. "US". Pass empty
+            string for no country filter.
+
+    Returns:
+        A text block listing up to 25 matching companies (name, website,
+        industry, employee range, country), or a message if none matched or
+        the database isn't available.
+    """
+    try:
+        rows = _query_companies_db(industry_keywords, employee_min, employee_max, country, limit=25)
+    except Exception as e:
+        return f"search_companies_database query failed: {e}"
+
+    if rows is None:
+        return (
+            "search_companies_database is not available - companies.duckdb "
+            "was not found next to agent_pipeline.py."
+        )
+    if not rows:
+        return "No companies matched those criteria."
+
+    lines = [f"Found {len(rows)} matching companies (showing up to 25):"]
+    for r in rows:
+        size = f"{r['employee_min'] if r['employee_min'] is not None else '?'}-{r['employee_max'] if r['employee_max'] is not None else '?'}"
+        lines.append(
+            f"- {r['name']} | {r['website']} | {r['industry'] or 'unknown industry'} | "
+            f"employees: {size} | {r['country_code'] or 'unknown country'}"
+        )
+    return "\n".join(lines)
+
+
+def discover_candidates(industry_keywords, employee_min, employee_max, country, limit=5):
+    """Python-side (non-agent) discovery query, used by the discover->research
+    pipeline (run_discover_and_research) to get a deterministic candidate list
+    before handing each one to the agent for research - same pattern as the
+    CSV path, where Python controls the loop and the agent judges one company
+    at a time. Only returns candidates that have a website, since save_signal
+    needs a domain to write a row.
+
+    Returns a list of company dicts shaped like read_companies_from_csv's
+    output, so they can go straight into run_agent_on_company.
+    """
+    rows = _query_companies_db(industry_keywords, employee_min, employee_max, country, limit=limit, require_website=True)
+    if not rows:
+        return []
+
+    companies = []
+    for r in rows:
+        emin, emax = r["employee_min"], r["employee_max"]
+        employee_count = emin if emin is not None else emax
+        companies.append({
+            "name": r["name"],
+            "website": r["website"],
+            "industry": r["industry"],
+            "employee_count": employee_count,
+            "city": None,
+            "state": None,
+            "country": r["country_code"],
+            "keywords": None,
+            "buyer_from_csv": None,
+        })
+    return companies
+
+
 def assign_tier(signal_found: bool, buyer_found: bool):
     """Fixed business rule, not an LLM decision - kept deterministic on purpose."""
     if signal_found and buyer_found:
@@ -366,7 +561,19 @@ Named buyer lookup - try these in order, stop as soon as one works:
    wrong name is worse than no name.
 
 Once you've done enough research to reach a conclusion, call save_signal exactly
-once with your findings. That is the only way your work gets recorded."""
+once with your findings. That is the only way your work gets recorded.
+
+Discovering new companies (search_companies_database): normally you're handed one
+company at a time from an Apollo export and go straight to researching it - in
+that case you do NOT need search_companies_database at all. Only use
+search_companies_database when you're explicitly asked to find NEW candidate
+companies (e.g. "find media companies in the US with 200-1000 employees") rather
+than being given a specific company to research. It searches a local offline
+database of ~17M companies by industry keywords, employee size range, and
+country, and returns firmographic matches only - it tells you nothing about IP/AI
+trigger signals. After getting candidates back from it, still run search_web on
+each candidate to check for an actual signal (and, if relevant, a named buyer)
+before calling save_signal for it."""
 
 
 def build_agent():
@@ -374,12 +581,27 @@ def build_agent():
         name="ip_signals_agent",
         model="gemini-flash-latest",
         instruction=AGENT_INSTRUCTION,
-        tools=[search_web, save_signal],
+        tools=[search_web, search_companies_database, save_signal],
     )
 
 
-async def run_agent_on_company(runner, session_service, app_name, company):
-    session = await session_service.create_session(app_name=app_name, user_id="pipeline")
+def _extract_retry_delay_seconds(exc, default=30.0):
+    """Gemini's 429 responses include a RetryInfo block telling you exactly
+    how long to wait - use it when present instead of guessing."""
+    try:
+        details = getattr(exc, "details", None)
+        error = details.get("error", details) if isinstance(details, dict) else {}
+        for d in error.get("details", []) if isinstance(error, dict) else []:
+            if str(d.get("@type", "")).endswith("RetryInfo"):
+                delay = str(d.get("retryDelay", ""))
+                if delay.endswith("s"):
+                    return float(delay[:-1])
+    except Exception:
+        pass
+    return default
+
+
+async def run_agent_on_company(runner, session_service, app_name, company, max_retries=5):
     domain = company["website"].replace("https://", "").replace("http://", "").strip("/").split("/")[0]
     location_bits = [b for b in [company.get("city"), company.get("state"), company.get("country")] if b]
     location = ", ".join(location_bits) if location_bits else "unknown"
@@ -407,11 +629,85 @@ async def run_agent_on_company(runner, session_service, app_name, company):
     )
     content = types.Content(role="user", parts=[types.Part(text=prompt)])
 
+    # Gemini's free tier is capped at 5 requests/minute, and a single company
+    # can take several LLM round-trips (once per tool call), so 429
+    # RESOURCE_EXHAUSTED is expected, not exceptional - retry with backoff
+    # instead of crashing the whole pipeline over one company. Each retry
+    # starts a fresh session rather than resuming the failed one, since a
+    # partially-completed turn can't be safely resumed - the small risk is a
+    # duplicate signals row for that one company if a tool call had already
+    # landed before the quota error hit; save_signal's Supabase upsert
+    # already de-duplicates the companies row via merge-duplicates.
+    for attempt in range(max_retries + 1):
+        session = await session_service.create_session(app_name=app_name, user_id="pipeline")
+        try:
+            final_text = None
+            async for event in runner.run_async(user_id="pipeline", session_id=session.id, new_message=content):
+                if event.is_final_response() and event.content and event.content.parts:
+                    final_text = event.content.parts[0].text
+            return final_text
+        except Exception as e:
+            is_quota_error = getattr(e, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
+            if not is_quota_error or attempt == max_retries:
+                raise
+            delay = _extract_retry_delay_seconds(e) + 3  # small buffer on top of Google's suggested delay
+            print(f"  Gemini free-tier rate limit hit (attempt {attempt + 1}/{max_retries}) - waiting {delay:.0f}s...")
+            time.sleep(delay)
+
+
+async def run_discover(industry, employee_min, employee_max, country):
+    """Standalone test path for the search_companies_database tool (task #28).
+    Unlike run_agent_on_company, this deliberately tells the agent to stop
+    after listing candidates - it does NOT go on to search_web/save_signal
+    for each one, so this is safe/cheap to run repeatedly just to confirm the
+    discovery tool itself is wired up and being called correctly."""
+    agent = build_agent()
+    session_service = InMemorySessionService()
+    app_name = "ip_signals"
+    runner = Runner(agent=agent, app_name=app_name, session_service=session_service)
+    session = await session_service.create_session(app_name=app_name, user_id="pipeline")
+
+    prompt = (
+        f"Use search_companies_database to find candidate companies matching:\n"
+        f"Industry keywords: {industry or 'none'}\n"
+        f"Employee count range: {employee_min or 'no min'} to {employee_max or 'no max'}\n"
+        f"Country: {country or 'none'}\n\n"
+        f"Call search_companies_database exactly once with these filters, then just "
+        f"list the candidates it returns in your final response. Do NOT call search_web "
+        f"or save_signal for any of them - this is only a discovery test, not full research."
+    )
+    content = types.Content(role="user", parts=[types.Part(text=prompt)])
+
     final_text = None
     async for event in runner.run_async(user_id="pipeline", session_id=session.id, new_message=content):
         if event.is_final_response() and event.content and event.content.parts:
             final_text = event.content.parts[0].text
     return final_text
+
+
+async def run_discover_and_research(industry, employee_min, employee_max, country, limit=5):
+    """Full discovery -> research -> save pipeline (task #28's actual goal):
+    query companies.duckdb directly in Python for candidates matching the
+    given firmographics, then run the SAME per-company agent flow used for
+    CSV rows (run_agent_on_company) on each one - so each candidate still
+    gets a real search_web-backed judgment call and a save_signal write,
+    identical in every way to a company that came from an Apollo export.
+    """
+    candidates = discover_candidates(industry, employee_min, employee_max, country, limit=limit)
+    print(f"Discovered {len(candidates)} candidate companies matching the filters\n")
+    if not candidates:
+        return
+
+    agent = build_agent()
+    session_service = InMemorySessionService()
+    app_name = "ip_signals"
+    runner = Runner(agent=agent, app_name=app_name, session_service=session_service)
+
+    for company in candidates:
+        print(f"--- {company['name']} ({company['website']}) ---")
+        result_text = await run_agent_on_company(runner, session_service, app_name, company)
+        print(f"  Agent's final response: {result_text}\n")
+        time.sleep(12)  # space out companies - Gemini free tier is 5 requests/minute
 
 
 async def run(csv_path, employee_min=None, employee_max=None, limit=None):
@@ -427,17 +723,55 @@ async def run(csv_path, employee_min=None, employee_max=None, limit=None):
         print(f"--- {company['name']} ({company['website']}) ---")
         result_text = await run_agent_on_company(runner, session_service, app_name, company)
         print(f"  Agent's final response: {result_text}\n")
-        time.sleep(1)  # be polite to the API between companies
+        time.sleep(12)  # space out companies - Gemini free tier is 5 requests/minute
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="IP Signals pipeline - Google ADK agent version")
-    parser.add_argument("csv_path", help="Path to an Apollo-exported CSV (one buyer-world list)")
+    parser.add_argument("csv_path", nargs="?", default=None, help="Path to an Apollo-exported CSV (one buyer-world list). Not needed with --discover.")
     parser.add_argument("--employee-min", type=int, default=None)
     parser.add_argument("--employee-max", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None, help="Cap number of companies processed (useful for a test run)")
     parser.add_argument("--show-columns", action="store_true", help="Print the CSV headers found and exit, for debugging column mapping")
+    parser.add_argument("--discover", action="store_true", help="Test search_companies_database directly instead of running the CSV pipeline - lists candidates only, does not research or save them")
+    parser.add_argument("--discover-research", action="store_true", help="Full pipeline: discover candidates from companies.duckdb, then actually research (search_web) and save (save_signal) each one - the real end-to-end discovery flow")
+    parser.add_argument("--discover-industry", default="", help="Industry keywords for --discover / --discover-research, e.g. 'media,entertainment'")
+    parser.add_argument("--discover-employee-min", type=int, default=0)
+    parser.add_argument("--discover-employee-max", type=int, default=0)
+    parser.add_argument("--discover-country", default="", help="Two-letter country code for --discover / --discover-research, e.g. 'US'")
+    parser.add_argument("--discover-limit", type=int, default=5, help="Max candidates to fully research with --discover-research (keeps API usage bounded)")
     args = parser.parse_args()
+
+    if args.discover:
+        # Only needs GOOGLE_API_KEY (for the agent's model) - not the full
+        # Supabase/SerpApi env vars, since this path never calls save_signal
+        # or search_web.
+        if not os.environ.get("GOOGLE_API_KEY"):
+            sys.exit("Missing environment variable: GOOGLE_API_KEY. Set it in this terminal before running.")
+        result = asyncio.run(run_discover(
+            industry=args.discover_industry,
+            employee_min=args.discover_employee_min,
+            employee_max=args.discover_employee_max,
+            country=args.discover_country,
+        ))
+        print(result)
+        sys.exit(0)
+
+    if args.discover_research:
+        # This path calls search_web and save_signal for real, so it needs
+        # the full set of env vars, same as the normal CSV pipeline.
+        _require_env_vars()
+        asyncio.run(run_discover_and_research(
+            industry=args.discover_industry,
+            employee_min=args.discover_employee_min,
+            employee_max=args.discover_employee_max,
+            country=args.discover_country,
+            limit=args.discover_limit,
+        ))
+        sys.exit(0)
+
+    if not args.csv_path:
+        sys.exit("csv_path is required unless you pass --discover or --discover-research.")
 
     if args.show_columns:
         with open(args.csv_path, newline="", encoding="utf-8-sig") as f:
