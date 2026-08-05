@@ -18,7 +18,11 @@ tools and chooses how to use them:
                                 only researching companies from a manually
                                 exported Apollo CSV
   - save_signal                 writes the final company + signal rows to
-                                Supabase
+                                Supabase (the system of record), then also
+                                best-effort upserts the company into HubSpot's
+                                CRM if HUBSPOT_ACCESS_TOKEN is set - matched
+                                by domain, using only standard Company
+                                properties so no HubSpot setup is required
 
 Note on search_web vs. ADK's built-in google_search tool: this script used to
 use ADK's built-in google_search (Gemini's own Search grounding). That was
@@ -53,6 +57,11 @@ Requires these environment variables to already be set in your terminal:
   SERPAPI_API_KEY          from serpapi.com - free tier, no Gemini billing needed
   SUPABASE_URL             e.g. https://xxxxx.supabase.co
   SUPABASE_SERVICE_KEY     the "secret" key (server-side only)
+
+Optional (HubSpot sync - pipeline runs fine without this, just skips HubSpot):
+  HUBSPOT_ACCESS_TOKEN     a HubSpot Private App token with
+                           crm.objects.companies.write scope. Create one in
+                           HubSpot under Settings -> Integrations -> Private Apps.
 
 Install dependencies first:
   pip install google-adk requests duckdb
@@ -109,6 +118,11 @@ if not os.environ.get("GOOGLE_API_KEY") and os.environ.get("GEMINI_API_KEY"):
 SERPAPI_API_KEY = os.environ.get("SERPAPI_API_KEY")
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY")
+# HubSpot sync is optional - if HUBSPOT_ACCESS_TOKEN isn't set, save_signal
+# just skips it and still writes to Supabase as before. Needs a HubSpot
+# Private App access token (Settings -> Integrations -> Private Apps in
+# HubSpot) with the crm.objects.companies.write scope.
+HUBSPOT_ACCESS_TOKEN = os.environ.get("HUBSPOT_ACCESS_TOKEN")
 
 
 def _require_env_vars():
@@ -130,6 +144,80 @@ SUPABASE_HEADERS = {
     "Content-Type": "application/json",
     "Prefer": "resolution=merge-duplicates,return=representation",
 }
+
+HUBSPOT_HEADERS = {
+    "Authorization": f"Bearer {HUBSPOT_ACCESS_TOKEN or ''}",
+    "Content-Type": "application/json",
+}
+
+
+def _push_to_hubspot(domain, company_name, industry, employee_count, hq_country, tier, tier_reason,
+                      signal_found, signal_type, quote, source_url, buyer_name, buyer_title):
+    """Upsert this company into HubSpot's CRM as a Company record, matched by
+    domain. Deliberately uses only HubSpot's default/standard Company
+    properties (domain, name, industry, numberofemployees, description) -
+    NOT custom properties - so this works immediately without anyone having
+    to pre-create custom fields in HubSpot first. The tier/signal details go
+    into the standard "description" field so they're visible in the HubSpot
+    UI with zero setup.
+
+    Returns a dict describing what happened; never raises - a HubSpot failure
+    should not take down the rest of save_signal (Supabase is still the
+    system of record)."""
+    if not HUBSPOT_ACCESS_TOKEN:
+        return {"synced": False, "reason": "HUBSPOT_ACCESS_TOKEN not set - skipped"}
+    if not domain:
+        return {"synced": False, "reason": "no domain - skipped"}
+
+    signal_summary = (
+        f"[IP Signals] Tier {tier} - {tier_reason}. "
+        f"Signal: {signal_type if signal_found else 'none found'}."
+    )
+    if quote:
+        signal_summary += f' Quote: "{quote}"'
+    if source_url:
+        signal_summary += f" Source: {source_url}"
+    if buyer_name:
+        signal_summary += f" Buyer contact: {buyer_name}" + (f" ({buyer_title})" if buyer_title else "")
+
+    properties = {
+        "domain": domain,
+        "name": company_name,
+        "description": signal_summary,
+    }
+    if industry:
+        properties["industry"] = industry
+    if employee_count:
+        properties["numberofemployees"] = str(employee_count)
+    if hq_country:
+        properties["country"] = hq_country
+
+    try:
+        search_resp = requests.post(
+            "https://api.hubapi.com/crm/v3/objects/companies/search",
+            headers=HUBSPOT_HEADERS,
+            json={"filterGroups": [{"filters": [{"propertyName": "domain", "operator": "EQ", "value": domain}]}], "limit": 1},
+            timeout=15,
+        )
+        search_resp.raise_for_status()
+        existing = search_resp.json().get("results", [])
+
+        if existing:
+            hubspot_id = existing[0]["id"]
+            resp = requests.patch(
+                f"https://api.hubapi.com/crm/v3/objects/companies/{hubspot_id}",
+                headers=HUBSPOT_HEADERS, json={"properties": properties}, timeout=15,
+            )
+        else:
+            resp = requests.post(
+                "https://api.hubapi.com/crm/v3/objects/companies",
+                headers=HUBSPOT_HEADERS, json={"properties": properties}, timeout=15,
+            )
+        resp.raise_for_status()
+        return {"synced": True, "hubspot_id": resp.json().get("id"), "updated": bool(existing)}
+    except requests.RequestException as e:
+        detail = e.response.text if getattr(e, "response", None) is not None else str(e)
+        return {"synced": False, "error": detail}
 
 # ---------------------------------------------------------------------------
 # Step 1: Apollo CSV read - unchanged from pipeline.py, already verified
@@ -519,7 +607,17 @@ def save_signal(
     except requests.RequestException as e:
         return {"saved": False, "error": str(e)}
 
-    return {"saved": True, "tier": tier, "tier_reason": reason}
+    # Supabase is the system of record - it's already saved at this point.
+    # HubSpot sync is best-effort on top of that: if it's not configured or
+    # fails, we still report the Supabase save as successful.
+    hubspot_result = _push_to_hubspot(
+        domain=domain, company_name=company_name, industry=industry,
+        employee_count=employee_count, hq_country=hq_country, tier=tier, tier_reason=reason,
+        signal_found=signal_found, signal_type=signal_type, quote=quote, source_url=source_url,
+        buyer_name=buyer_name, buyer_title=buyer_title,
+    )
+
+    return {"saved": True, "tier": tier, "tier_reason": reason, "hubspot": hubspot_result}
 
 
 # ---------------------------------------------------------------------------

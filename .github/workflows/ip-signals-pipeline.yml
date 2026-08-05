@@ -12,18 +12,35 @@ name: IP Signals - scheduled pipeline run
 #   SUPABASE_URL
 #   SUPABASE_SERVICE_KEY
 # (same four values already in your local .env file - never commit .env itself)
+# Optional fifth secret: HUBSPOT_ACCESS_TOKEN - if set, save_signal also
+# upserts each saved company into HubSpot; if unset, that step just skips.
+#
+# Discovery mode needs companies.duckdb (1.47GB - too big to commit to git
+# directly) available on the runner. It's hosted as a GitHub Release asset
+# instead: https://github.com/ReinventDAO/Sales-Leads-Agents-Pipeline/releases/tag/data-v1
+# The "Download discovery database" step below pulls it down before running
+# discover mode - CSV mode doesn't need it and skips that step entirely.
 
 on:
   schedule:
     # Every Monday at 09:00 UTC. Adjust to taste - cron is UTC, not local time.
     - cron: "0 9 * * 1"
   workflow_dispatch:
-    # Lets you trigger a run manually from the Actions tab, with the CSV and
-    # limit chosen at run time instead of being hardcoded.
+    # Lets you trigger a run manually from the Actions tab, choosing CSV mode
+    # (research companies from an Apollo export) or discover mode (agent
+    # finds new candidates from the 17M-company database first).
     inputs:
-      csv_path:
-        description: "Which buyer-world CSV to run"
+      mode:
+        description: "Which pipeline mode to run"
         required: true
+        default: "csv"
+        type: choice
+        options:
+          - csv
+          - discover
+      csv_path:
+        description: "[csv mode] Which buyer-world CSV to run"
+        required: false
         default: "buyer_world_1.csv"
         type: choice
         options:
@@ -31,9 +48,29 @@ on:
           - buyer_world_2.csv
           - buyer_world_3.csv
       limit:
-        description: "Max companies to process this run"
-        required: true
+        description: "[csv mode] Max companies to process this run"
+        required: false
         default: "5"
+      discover_industry:
+        description: "[discover mode] Industry keywords, e.g. media,entertainment"
+        required: false
+        default: "media,entertainment"
+      discover_employee_min:
+        description: "[discover mode] Min employee count (0 = no min)"
+        required: false
+        default: "200"
+      discover_employee_max:
+        description: "[discover mode] Max employee count (0 = no max)"
+        required: false
+        default: "1000"
+      discover_country:
+        description: "[discover mode] Two-letter country code, e.g. US"
+        required: false
+        default: "US"
+      discover_limit:
+        description: "[discover mode] Max candidates to fully research"
+        required: false
+        default: "3"
 
 jobs:
   run-pipeline:
@@ -51,20 +88,45 @@ jobs:
       - name: Install dependencies
         run: pip install google-adk requests duckdb
 
-      - name: Run pipeline (scheduled run)
+      - name: Download discovery database
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'discover'
+        run: |
+          curl -L -o companies.duckdb \
+            https://github.com/ReinventDAO/Sales-Leads-Agents-Pipeline/releases/download/data-v1/companies.duckdb
+          ls -lh companies.duckdb
+
+      - name: Run pipeline (scheduled run - CSV mode)
         if: github.event_name == 'schedule'
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
         run: python agent_pipeline.py buyer_world_1.csv --limit 5
 
-      - name: Run pipeline (manual run)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Run pipeline (manual run - CSV mode)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'csv'
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
         run: python agent_pipeline.py "${{ github.event.inputs.csv_path }}" --limit "${{ github.event.inputs.limit }}"
+
+      - name: Run pipeline (manual run - discover mode)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'discover'
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
+        run: |
+          python agent_pipeline.py --discover-research \
+            --discover-industry "${{ github.event.inputs.discover_industry }}" \
+            --discover-employee-min "${{ github.event.inputs.discover_employee_min }}" \
+            --discover-employee-max "${{ github.event.inputs.discover_employee_max }}" \
+            --discover-country "${{ github.event.inputs.discover_country }}" \
+            --discover-limit "${{ github.event.inputs.discover_limit }}"
