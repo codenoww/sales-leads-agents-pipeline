@@ -90,9 +90,20 @@ jobs:
 
       - name: Download discovery database
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'discover'
+        # Plain curl doesn't work here: this is a private repo, so an
+        # unauthenticated request to the release asset URL gets redirected to
+        # a GitHub login page instead of the file - that HTML page then gets
+        # saved as companies.duckdb, which is why DuckDB rejected it as "not
+        # a valid database file". The gh CLI (preinstalled on every GitHub
+        # runner) authenticates automatically via GH_TOKEN and downloads the
+        # real binary asset instead.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -L -o companies.duckdb \
-            https://github.com/ReinventDAO/Sales-Leads-Agents-Pipeline/releases/download/data-v1/companies.duckdb
+          gh release download data-v1 \
+            --repo ReinventDAO/Sales-Leads-Agents-Pipeline \
+            --pattern companies.duckdb \
+            --clobber
           ls -lh companies.duckdb
 
       - name: Run pipeline (scheduled run - CSV mode)
