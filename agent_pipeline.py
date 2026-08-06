@@ -8,9 +8,14 @@ tools and chooses how to use them:
 
   - search_web                  a plain Python function tool that calls
                                 SerpApi's Google Search API - the agent
-                                decides what to search for, both for
-                                trigger-signal research and for finding a
-                                named buyer
+                                decides what to search for, for trigger-
+                                signal research
+  - find_buyer                  dedicated named-buyer discovery tool - runs a
+                                fixed set of title-targeted, LinkedIn-biased,
+                                and leadership-page searches in one call
+                                (instead of the agent calling search_web
+                                once per title), and flags names that
+                                corroborate across more than one search
   - search_companies_database   discovery tool - queries a local offline
                                 DuckDB database (companies.duckdb, ~17M
                                 companies) by industry/employee size/country
@@ -50,7 +55,8 @@ judgment; turning those two facts into a tier number is a fixed rule.
 Note: an earlier version of this script also called People Data Labs (PDL) for
 named-buyer lookup. That account is disabled, so it's been removed entirely -
 buyer lookup now runs purely on the CSV's own contact columns (if present) or
-the agent's own search_web calls, both free.
+the dedicated find_buyer tool (title-targeted + LinkedIn-biased + leadership-
+page search via SerpApi), both free.
 
 Requires these environment variables to already be set in your terminal:
   GOOGLE_API_KEY (or GEMINI_API_KEY - either name works, ADK wants GOOGLE_API_KEY)
@@ -71,6 +77,7 @@ Usage:
 """
 
 import os
+import re
 import sys
 import csv
 import time
@@ -357,6 +364,114 @@ def search_web(query: str) -> str:
         snippet = r.get("snippet", "")
         lines.append(f"- {title}\n  {link}\n  \"{snippet}\"")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Named buyer discovery - a dedicated tool instead of the agent manually
+# calling search_web once per job title. Two concrete wins from doing it
+# this way:
+#   1. Quota: each search_web call the agent makes costs a full extra LLM
+#      turn (Gemini has to process the results and decide what's next). On
+#      Gemini's free tier (20 requests/day), hunting one title at a time
+#      across 6+ titles could burn most of a day's quota on ONE company's
+#      buyer lookup alone. find_buyer runs all the searches directly via
+#      requests, in one tool call - one LLM turn in, one summarized result
+#      out, no matter how many titles get searched.
+#   2. Corroboration: a name that turns up independently across more than
+#      one search (different title query, or a LinkedIn-biased query) is a
+#      much stronger signal than a single passing mention - this tool flags
+#      those automatically so the agent doesn't have to hold that in its head.
+# ---------------------------------------------------------------------------
+BUYER_TITLES = [
+    "Chief IP Officer",
+    "VP Licensing",
+    "General Counsel",
+    "Head of AI Governance",
+    "Head of Business Affairs",
+    "Director of Brand Protection",
+]
+
+
+def find_buyer(company_name: str, domain: str) -> str:
+    """Search for a named buyer contact at this company, across several
+    likely job titles plus a LinkedIn-biased search and a company
+    leadership-page search - all in one call. Use this INSTEAD of calling
+    search_web repeatedly to hunt for a buyer; call it once per company.
+
+    You still make the final judgment on the results: only accept a name if
+    a result's snippet clearly and specifically names a real person
+    currently in that role at THIS company - a title on a generic
+    "leadership"/"about us" page counts, a vague mention or a person at a
+    different company does not. Names flagged below as appearing in more
+    than one independent search are stronger candidates, but still check the
+    actual snippet context before trusting one - if you're not confident,
+    leave buyer fields empty rather than guessing. A wrong name is worse
+    than no name.
+
+    Args:
+        company_name: the company's name, e.g. "Acme Corp"
+        domain: the company's website domain, e.g. "acme.com" - empty string
+            if unknown. Used to bias the leadership-page search.
+
+    Returns:
+        A text block with results grouped by search query, plus a summary of
+        any names that appeared in more than one independent search.
+    """
+    if not SERPAPI_API_KEY:
+        return "find_buyer is not configured (missing SERPAPI_API_KEY) - cannot search."
+
+    queries = [f'"{company_name}" {title}' for title in BUYER_TITLES]
+    queries.append(f'site:linkedin.com/in "{company_name}"')
+    queries.append(
+        f'"{company_name}" leadership team OR executives site:{domain}' if domain
+        else f'"{company_name}" leadership team OR executives'
+    )
+
+    all_lines = []
+    name_mentions = {}  # candidate name -> set of queries it independently appeared in
+
+    for query in queries:
+        try:
+            resp = requests.get(
+                "https://serpapi.com/search",
+                params={"engine": "google", "q": query, "num": 3, "api_key": SERPAPI_API_KEY},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as e:
+            all_lines.append(f"[Search failed for: {query} - {e}]")
+            continue
+
+        results = data.get("organic_results") or []
+        if not results:
+            all_lines.append(f"No results for: {query}")
+            continue
+
+        all_lines.append(f"Results for: {query}")
+        for r in results[:3]:
+            title = r.get("title", "")
+            link = r.get("link", "")
+            snippet = r.get("snippet", "")
+            all_lines.append(f"  - {title}\n    {link}\n    \"{snippet}\"")
+            # Crude corroboration heuristic: pull out capitalized two-word
+            # sequences (rough proxy for "First Last" names) and track which
+            # distinct queries each one showed up under. Not perfect - just a
+            # hint for the agent, which still reads the actual snippets.
+            for m in re.findall(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", f"{title} {snippet}"):
+                name_mentions.setdefault(m, set()).add(query)
+
+    corroborated = sorted({
+        name for name, qs in name_mentions.items()
+        if len(qs) >= 2 and name.lower() != company_name.lower()
+    })
+    if corroborated:
+        all_lines.append(
+            "\nNames appearing in more than one independent search (stronger candidates, "
+            "but still verify context): " + ", ".join(corroborated)
+        )
+
+    return "\n".join(all_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -648,15 +763,19 @@ search_web result.
 Named buyer lookup - try these in order, stop as soon as one works:
 1. If the prompt already tells you a named contact is known from the CSV export,
    just use that - don't look any further.
-2. Otherwise, use search_web yourself: search for the company's name combined
-   with a likely title - for example, try the company name plus "VP Licensing",
-   plus "Chief IP Officer", plus "General Counsel", and plus "Head of Licensing"
-   as separate searches. Only use a name and title from this search if a result's
-   snippet clearly and specifically names a real person currently in that role
-   at this specific company - a title on a generic "leadership" or "about us"
-   page counts, a vague mention or a person at a different company does not.
-   If you're not confident, leave buyer fields empty rather than guessing - a
-   wrong name is worse than no name.
+2. Otherwise, call find_buyer(company_name, domain) exactly once. It searches
+   several likely titles (Chief IP Officer, VP Licensing, General Counsel, Head
+   of AI Governance, Head of Business Affairs, Director of Brand Protection),
+   plus a LinkedIn-biased search and a leadership-page search, all in a single
+   call - do NOT call search_web repeatedly to hunt for a buyer yourself, that
+   wastes requests find_buyer already covers. Only use a name and title from
+   its results if a result's snippet clearly and specifically names a real
+   person currently in that role at this specific company - a title on a
+   generic "leadership" or "about us" page counts, a vague mention or a person
+   at a different company does not. Names find_buyer flags as appearing in more
+   than one independent search are stronger candidates, but still check the
+   actual snippet context before trusting one. If you're not confident, leave
+   buyer fields empty rather than guessing - a wrong name is worse than no name.
 
 Once you've done enough research to reach a conclusion, call save_signal exactly
 once with your findings. That is the only way your work gets recorded.
@@ -679,7 +798,7 @@ def build_agent():
         name="ip_signals_agent",
         model="gemini-flash-latest",
         instruction=AGENT_INSTRUCTION,
-        tools=[search_web, search_companies_database, save_signal],
+        tools=[search_web, find_buyer, search_companies_database, save_signal],
     )
 
 
