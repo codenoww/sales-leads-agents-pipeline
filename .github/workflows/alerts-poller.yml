@@ -1,0 +1,66 @@
+name: IP Signals - Google Alerts poller
+
+# Polls each Google Alerts RSS feed in alerts_config.json for new entries,
+# and researches (search_web/find_buyer/save_signal, same as
+# `agent_pipeline.py --company`) any company with a genuinely new entry
+# since the last poll. See alerts_poller.py's module docstring for the full
+# one-time setup (Supabase alert_events table + creating the Alerts
+# themselves with RSS delivery, not email).
+#
+# alerts_config.json is gitignored (it's not exactly secret, but no reason
+# to commit it either) - so this workflow needs it supplied a different way.
+# Simplest option: put the *entire file's contents* into one repo secret
+# called ALERTS_CONFIG_JSON (Settings -> Secrets and variables -> Actions ->
+# New repository secret, paste the whole JSON array as the value), and the
+# "Write alerts config" step below writes it to disk before polling.
+#
+# Needs the same four required secrets as ip-signals-pipeline.yml
+# (GOOGLE_API_KEY, SERPAPI_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_KEY),
+# plus this workflow's own ALERTS_CONFIG_JSON, plus the same optional
+# HUBSPOT_ACCESS_TOKEN / APIFY_API_TOKEN if you've set those up.
+
+on:
+  schedule:
+    # Every hour, on the hour. Google Alerts itself only checks for new web
+    # content "as-it-happens" at best, so polling much more often than this
+    # just burns quota without finding anything new sooner.
+    - cron: "0 * * * *"
+  workflow_dispatch: {}
+
+jobs:
+  poll-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install google-adk requests duckdb litellm
+
+      - name: Write alerts config
+        env:
+          ALERTS_CONFIG_JSON: ${{ secrets.ALERTS_CONFIG_JSON }}
+        run: |
+          if [ -z "$ALERTS_CONFIG_JSON" ]; then
+            echo "ALERTS_CONFIG_JSON secret is not set - see this file's header comment for setup." >&2
+            exit 1
+          fi
+          echo "$ALERTS_CONFIG_JSON" > alerts_config.json
+          python -c "import json; json.load(open('alerts_config.json'))"  # fail fast on malformed JSON
+
+      - name: Poll alerts and research any new companies
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
+          APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: python alerts_poller.py

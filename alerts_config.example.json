@@ -1,0 +1,7 @@
+[
+  {
+    "company": "Acme Corp",
+    "domain": "acme.com",
+    "feed_url": "https://www.google.com/alerts/feeds/REPLACE_WITH_YOUR_ALERT_ID/REPLACE_WITH_YOUR_FEED_ID"
+  }
+]

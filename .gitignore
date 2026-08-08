@@ -1,1 +1,9 @@
 .env
+# Your real Google Alerts feed URLs - not secret exactly, but no reason to
+# commit them either. Copy alerts_config.example.json to alerts_config.json
+# and fill in your real feeds; that file stays local/untracked.
+alerts_config.json
+# 1.47GB discovery database - hosted as a GitHub Release asset instead
+# (release tag data-v1), never committed directly.
+companies.duckdb
+__pycache__/

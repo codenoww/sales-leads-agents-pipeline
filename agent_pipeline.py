@@ -69,11 +69,50 @@ Optional (HubSpot sync - pipeline runs fine without this, just skips HubSpot):
                            crm.objects.companies.write scope. Create one in
                            HubSpot under Settings -> Integrations -> Private Apps.
 
+Optional (Apify fallback for find_buyer on small companies - pipeline runs
+fine without this, just relies on SerpApi alone):
+  APIFY_API_TOKEN          from apify.com, Settings -> Integrations -> API
+                           tokens. Costs real Apify platform credits per
+                           call, unlike SerpApi's free tier - only used for
+                           companies under 200 employees, scraping their own
+                           website and public Facebook page directly.
+
+Optional (Groq fallback when Gemini's DAILY free-tier cap is hit - pipeline
+runs fine without this, just raises once the daily cap is hit, same as
+before):
+  GROQ_API_KEY             free key from console.groq.com. Also needs
+                           `pip install litellm` (not in the base install
+                           line below, since most runs never touch this
+                           path). Optional GROQ_FALLBACK_MODEL env var picks
+                           the Groq model (defaults to
+                           groq/llama-3.3-70b-versatile).
+
+New CLI modes worth knowing about:
+  python agent_pipeline.py --company "Acme Corp" --domain acme.com
+      Research and save exactly one company, no CSV/discovery needed - the
+      entry point for acting on a single lead you learned about some other
+      way (e.g. alerts_poller.py uses this internally for each new alert).
+  python agent_pipeline.py --rescan
+      Re-check every company already saved in Supabase for new signals or
+      buyer changes, instead of only ever researching each company once.
+  See alerts_poller.py for the Google Alerts RSS polling companion script.
+
 Install dependencies first:
   pip install google-adk requests duckdb
 
 Usage:
   python agent_pipeline.py path/to/apollo_export.csv --limit 3
+
+Lead delivery digest (task: close the loop on the "delivered" flag every
+saved company row already carries but nothing previously read): pulls every
+company with delivered=false, groups by tier with its signal evidence and
+buyer contact, prints/optionally writes that digest, then marks those
+companies delivered=true so re-runs only ever report genuinely new leads.
+Pure Supabase read/write - no Gemini or SerpApi calls, so it's free to run
+as often as you like and never touches the daily Gemini quota.
+  python agent_pipeline.py --deliver
+  python agent_pipeline.py --deliver --deliver-output digest.md
+  python agent_pipeline.py --deliver --deliver-dry-run   # preview, don't mark delivered
 """
 
 import os
@@ -83,6 +122,7 @@ import csv
 import time
 import asyncio
 import argparse
+import datetime
 import requests
 import duckdb
 
@@ -130,6 +170,24 @@ SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY")
 # Private App access token (Settings -> Integrations -> Private Apps in
 # HubSpot) with the crm.objects.companies.write scope.
 HUBSPOT_ACCESS_TOKEN = os.environ.get("HUBSPOT_ACCESS_TOKEN")
+# Apify sync is also optional - if APIFY_API_TOKEN isn't set, find_buyer just
+# skips the two Apify actors and relies on SerpApi results alone (unchanged
+# behavior). Unlike SerpApi's free tier, Apify actor runs cost real platform
+# credits per call, so this only ever runs for small companies (see
+# SMALL_BUSINESS_EMPLOYEE_THRESHOLD) where SerpApi alone tends to come up
+# empty - get a token from apify.com, Settings -> Integrations -> API tokens.
+APIFY_API_TOKEN = os.environ.get("APIFY_API_TOKEN")
+# Groq fallback is also optional - if GROQ_API_KEY isn't set, run_agent_on_company
+# behaves exactly as before (retries Gemini, eventually raises if the daily
+# cap is hit). If it IS set, hitting Gemini's DAILY free-tier cap (not the
+# per-minute one - that's already handled by the existing retry-with-backoff)
+# switches the rest of this run over to Groq instead of stalling until
+# midnight Pacific. Groq's free tier is roughly 700x more generous (14,400
+# requests/day on llama-3.1-8b-instant vs Gemini's 20/day) but is somewhat
+# less reliable at multi-step tool-calling, which is why this is a fallback,
+# not the default - get a free key from console.groq.com.
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL", "groq/llama-3.3-70b-versatile")
 
 
 def _require_env_vars():
@@ -391,8 +449,79 @@ BUYER_TITLES = [
     "Director of Brand Protection",
 ]
 
+# Smaller/local businesses (trampoline parks, salons, apparel shops, etc.)
+# essentially never have a "Chief IP Officer" or "VP Licensing" - those
+# enterprise titles just return nothing for them. The real decision-maker at
+# a small company is usually the owner or a generalist exec, so this is a
+# separate, deliberately different title list - not a subset of BUYER_TITLES.
+SMALL_BUSINESS_TITLES = [
+    "Owner",
+    "Founder",
+    "Co-Founder",
+    "President",
+    "CEO",
+    "General Manager",
+]
 
-def find_buyer(company_name: str, domain: str) -> str:
+SMALL_BUSINESS_EMPLOYEE_THRESHOLD = 200
+
+# Two Apify actors used as a supplemental data source for small companies
+# only, gated behind APIFY_API_TOKEN. Chosen deliberately over the LinkedIn/
+# Instagram scrapers we looked at: these two scrape a company's own website
+# and its own public Facebook page - not a platform that's actively suing
+# scrapers over ToS violations the way LinkedIn currently is (LinkedIn v.
+# Proxycurl, filed Jan 2025, is exactly this category of tool). Actor IDs are
+# the numeric IDs from each actor's Apify Store page, not the owner/name
+# slug, since that's what the run-sync API endpoint expects in the URL path.
+APIFY_CONTACT_SCRAPER_ACTOR_ID = "2RxbxbuelHKumjdS6"  # dainty_screw/contact-info-scraper - scrapes a company's own website
+APIFY_FACEBOOK_CONTACT_ACTOR_ID = "oJ48ceKNY7ueGPGL0"  # apify/facebook-page-contact-information - scrapes a public FB page
+
+
+def _run_apify_actor(actor_id: str, run_input: dict, timeout: int = 90):
+    """Runs an Apify Actor synchronously via run-sync-get-dataset-items and
+    returns its output rows. Costs real Apify platform credits per call
+    (unlike SerpApi's free tier) - only called where that's clearly worth
+    it. Never raises - a scraper failure should not take down buyer lookup,
+    which still has SerpApi results to fall back on either way."""
+    if not APIFY_API_TOKEN:
+        return []
+    try:
+        resp = requests.post(
+            f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items",
+            params={"token": APIFY_API_TOKEN},
+            json=run_input,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        items = resp.json()
+        return items if isinstance(items, list) else []
+    except requests.RequestException as e:
+        return [{"_apify_error": str(e)}]
+
+
+def _summarize_apify_items(items, max_items=5):
+    """Turns whatever an Apify actor's dataset rows contain into readable
+    lines, without hardcoding exact field names - different actors (and
+    different actor versions) name their output fields slightly differently,
+    so this just surfaces whatever scalar fields came back rather than
+    silently dropping real data because a guessed key name didn't match."""
+    lines = []
+    for item in items[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("_apify_error"):
+            lines.append(f"  [Apify actor call failed: {item['_apify_error']}]")
+            continue
+        parts = [
+            f"{k}: {v}" for k, v in item.items()
+            if v not in (None, "", [], {}) and not isinstance(v, (dict, list)) and not k.startswith("_")
+        ]
+        if parts:
+            lines.append("  - " + ", ".join(parts))
+    return lines
+
+
+def find_buyer(company_name: str, domain: str, employee_count: int = 0) -> str:
     """Search for a named buyer contact at this company, across several
     likely job titles plus a LinkedIn-biased search and a company
     leadership-page search - all in one call. Use this INSTEAD of calling
@@ -411,7 +540,15 @@ def find_buyer(company_name: str, domain: str) -> str:
     Args:
         company_name: the company's name, e.g. "Acme Corp"
         domain: the company's website domain, e.g. "acme.com" - empty string
-            if unknown. Used to bias the leadership-page search.
+            if unknown. Used to bias the leadership-page/about-page search.
+        employee_count: the company's employee count if you know it, else 0.
+            Below 200 employees, this searches Owner/Founder/President/CEO/
+            General Manager instead of enterprise titles like "Chief IP
+            Officer" or "VP Licensing" - those titles essentially never exist
+            at a small or local business, so searching for them just wastes
+            the call. Pass whatever employee count you already have for this
+            company; if you don't know it, leave it as 0 and this defaults to
+            the enterprise title list.
 
     Returns:
         A text block with results grouped by search query, plus a summary of
@@ -420,15 +557,31 @@ def find_buyer(company_name: str, domain: str) -> str:
     if not SERPAPI_API_KEY:
         return "find_buyer is not configured (missing SERPAPI_API_KEY) - cannot search."
 
-    queries = [f'"{company_name}" {title}' for title in BUYER_TITLES]
+    is_small = 0 < employee_count < SMALL_BUSINESS_EMPLOYEE_THRESHOLD
+    titles = SMALL_BUSINESS_TITLES if is_small else BUYER_TITLES
+
+    queries = [f'"{company_name}" {title}' for title in titles]
     queries.append(f'site:linkedin.com/in "{company_name}"')
-    queries.append(
-        f'"{company_name}" leadership team OR executives site:{domain}' if domain
-        else f'"{company_name}" leadership team OR executives'
-    )
+    if is_small:
+        # Small/local businesses rarely have a dedicated "leadership" page,
+        # but often name the owner on an About/Team page, or on their
+        # Facebook/Instagram bio - neither of which enterprise companies
+        # reliably use for this, so this branch is deliberately different
+        # from the enterprise query below, not just a broader version of it.
+        queries.append(
+            f'"{company_name}" owner OR founder about OR team site:{domain}' if domain
+            else f'"{company_name}" owner OR founder about OR team'
+        )
+        queries.append(f'"{company_name}" owner OR founder site:facebook.com OR site:instagram.com')
+    else:
+        queries.append(
+            f'"{company_name}" leadership team OR executives site:{domain}' if domain
+            else f'"{company_name}" leadership team OR executives'
+        )
 
     all_lines = []
     name_mentions = {}  # candidate name -> set of queries it independently appeared in
+    facebook_pages = []  # facebook.com page links spotted in results, for the Apify fallback below
 
     for query in queries:
         try:
@@ -454,6 +607,8 @@ def find_buyer(company_name: str, domain: str) -> str:
             link = r.get("link", "")
             snippet = r.get("snippet", "")
             all_lines.append(f"  - {title}\n    {link}\n    \"{snippet}\"")
+            if "facebook.com/" in link and link not in facebook_pages:
+                facebook_pages.append(link)
             # Crude corroboration heuristic: pull out capitalized two-word
             # sequences (rough proxy for "First Last" names) and track which
             # distinct queries each one showed up under. Not perfect - just a
@@ -471,6 +626,30 @@ def find_buyer(company_name: str, domain: str) -> str:
             "but still verify context): " + ", ".join(corroborated)
         )
 
+    # Small companies only, and only if APIFY_API_TOKEN is configured: SerpApi
+    # only ever returns short indexed snippets, so if the company's own
+    # website or Facebook page actually lists an owner's name/email/phone
+    # further down the page than Google indexed, SerpApi alone would miss
+    # it. These two Apify actors scrape those pages directly instead of
+    # relying on what Google chose to index.
+    if is_small and APIFY_API_TOKEN:
+        if domain:
+            contact_items = _run_apify_actor(
+                APIFY_CONTACT_SCRAPER_ACTOR_ID,
+                {"startUrls": [{"url": f"https://{domain}"}], "maxRequests": 8, "maxDepth": 1},
+            )
+            summary = _summarize_apify_items(contact_items)
+            if summary:
+                all_lines.append(f"\nApify Contact Info Scraper results for {domain} (direct site scrape):")
+                all_lines.extend(summary)
+
+        if facebook_pages:
+            fb_items = _run_apify_actor(APIFY_FACEBOOK_CONTACT_ACTOR_ID, {"pages": facebook_pages[:2]})
+            summary = _summarize_apify_items(fb_items)
+            if summary:
+                all_lines.append(f"\nApify Facebook Page Contact Info Scraper results for {', '.join(facebook_pages[:2])}:")
+                all_lines.extend(summary)
+
     return "\n".join(all_lines)
 
 
@@ -479,9 +658,15 @@ def find_buyer(company_name: str, domain: str) -> str:
 # of ~17M companies (BigPicture's LinkedIn-derived firmographic dataset,
 # ingested by ingest_companies_duckdb.py) so the agent can find NEW candidate
 # companies on its own, instead of being limited to whatever was manually
-# exported into an Apollo CSV. companies.duckdb must sit next to this script.
+# exported into an Apollo CSV. Defaults to sitting next to this script, but
+# it's a 1.47GB file with no reason to live inside a OneDrive-synced folder
+# (it's not source code, and it's already backed up separately as a GitHub
+# Release asset) - set COMPANIES_DB_PATH in .env to point somewhere else,
+# e.g. a plain non-synced folder, if you'd rather keep it out of OneDrive.
 # ---------------------------------------------------------------------------
-COMPANIES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "companies.duckdb")
+COMPANIES_DB_PATH = os.environ.get("COMPANIES_DB_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "companies.duckdb"
+)
 
 _companies_db_con = None
 
@@ -736,6 +921,133 @@ def save_signal(
 
 
 # ---------------------------------------------------------------------------
+# Step 2.5: Lead delivery/digest - save_signal writes a "delivered": False
+# flag on every company row, but nothing read or acted on it until now. This
+# closes that loop: pull companies not yet delivered, group by tier, pull
+# their matching signal rows, format a plain-text digest, print/optionally
+# write it to a file, then mark those companies delivered=true so the next
+# run only reports genuinely new leads. Pure Supabase read/write - no
+# Gemini or SerpApi calls, so it doesn't touch the daily Gemini quota and can
+# be run as often as you like.
+# ---------------------------------------------------------------------------
+TIER_LABELS = {
+    1: "Tier 1 - signal + named buyer (act now)",
+    2: "Tier 2 - signal or buyer, not both (nurture)",
+    3: "Tier 3 - no signal or buyer yet (watch only)",
+}
+
+
+def _fetch_undelivered_companies():
+    """All companies rows with delivered = false, tier 1 first."""
+    resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/companies",
+        headers=SUPABASE_HEADERS,
+        params={"delivered": "eq.false", "order": "tier.asc,name.asc"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _fetch_signals_for_domains(domains):
+    """Signals don't come back embedded in the companies query above (that
+    needs a configured PostgREST foreign-key embed we can't assume exists),
+    so fetch them separately in one batched request and merge in Python."""
+    if not domains:
+        return {}
+    resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/signals",
+        headers=SUPABASE_HEADERS,
+        params={"company_domain": f"in.({','.join(domains)})"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    by_domain = {}
+    for row in resp.json():
+        by_domain.setdefault(row["company_domain"], []).append(row)
+    return by_domain
+
+
+def _mark_delivered(domains):
+    """One batched PATCH covering every domain in this digest, not one
+    request per company."""
+    if not domains:
+        return
+    resp = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/companies",
+        headers=SUPABASE_HEADERS,
+        params={"domain": f"in.({','.join(domains)})"},
+        json={"delivered": True},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def build_digest(companies):
+    """Turn a list of company rows (from _fetch_undelivered_companies) into a
+    plain-text/Markdown digest, grouped by tier, with each company's signal
+    evidence and buyer contact pulled in underneath it."""
+    domains = [c["domain"] for c in companies if c.get("domain")]
+    signals_by_domain = _fetch_signals_for_domains(domains)
+
+    by_tier = {1: [], 2: [], 3: []}
+    for c in companies:
+        by_tier.setdefault(c.get("tier") or 3, []).append(c)
+
+    today = datetime.date.today().isoformat()
+    lines = [f"IP Signals Lead Digest - {today}", ""]
+    total = len(companies)
+    lines.append(f"{total} new lead(s) since the last digest." if total else "No new leads since the last digest.")
+    lines.append("")
+
+    for tier in (1, 2, 3):
+        rows = by_tier.get(tier, [])
+        if not rows:
+            continue
+        lines.append(f"== {TIER_LABELS[tier]} ({len(rows)}) ==")
+        for c in rows:
+            lines.append(f"- {c.get('name') or c['domain']} ({c['domain']}) - {c.get('industry') or 'industry unknown'}")
+            if c.get("buyer_name"):
+                title_bit = f", {c['buyer_title']}" if c.get("buyer_title") else ""
+                lines.append(f"    buyer: {c['buyer_name']}{title_bit}")
+            for s in signals_by_domain.get(c["domain"], []):
+                if not s.get("signal_found"):
+                    continue
+                quote_bit = f' - "{s["quote"]}"' if s.get("quote") else ""
+                source_bit = f" ({s['source_url']})" if s.get("source_url") else ""
+                lines.append(f"    signal ({s.get('type')}){quote_bit}{source_bit}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_deliver(output_path=None, dry_run=False):
+    """Entry point for --deliver. Fetches undelivered leads, prints (and
+    optionally writes) the digest, then marks those companies delivered=true
+    unless --deliver-dry-run was passed."""
+    companies = _fetch_undelivered_companies()
+    if not companies:
+        print("No new leads to deliver.")
+        return
+
+    digest = build_digest(companies)
+    print(digest)
+
+    if output_path:
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(digest)
+        print(f"Digest written to {output_path}")
+
+    if dry_run:
+        print("--deliver-dry-run set - companies NOT marked as delivered.")
+        return
+
+    domains = [c["domain"] for c in companies if c.get("domain")]
+    _mark_delivered(domains)
+    print(f"Marked {len(domains)} companies as delivered.")
+
+
+# ---------------------------------------------------------------------------
 # Step 3: The agent itself
 # ---------------------------------------------------------------------------
 AGENT_INSTRUCTION = """You are the IP Signals research agent. For each company you're
@@ -763,12 +1075,21 @@ search_web result.
 Named buyer lookup - try these in order, stop as soon as one works:
 1. If the prompt already tells you a named contact is known from the CSV export,
    just use that - don't look any further.
-2. Otherwise, call find_buyer(company_name, domain) exactly once. It searches
-   several likely titles (Chief IP Officer, VP Licensing, General Counsel, Head
-   of AI Governance, Head of Business Affairs, Director of Brand Protection),
-   plus a LinkedIn-biased search and a leadership-page search, all in a single
-   call - do NOT call search_web repeatedly to hunt for a buyer yourself, that
-   wastes requests find_buyer already covers. Only use a name and title from
+2. Otherwise, call find_buyer(company_name, domain, employee_count) exactly
+   once - always pass the employee_count you already have for this company
+   (0 if genuinely unknown). Below 200 employees it automatically searches
+   small-business-appropriate titles (Owner, Founder, Co-Founder, President,
+   CEO, General Manager) plus About/Team pages and Facebook/Instagram bios,
+   instead of enterprise titles like Chief IP Officer or VP Licensing that
+   essentially never exist at a small or local business - so always pass the
+   real employee_count rather than leaving it at 0, or you'll get enterprise-
+   only results for a company that's actually small. At 200+ employees it
+   searches the enterprise titles (Chief IP Officer, VP Licensing, General
+   Counsel, Head of AI Governance, Head of Business Affairs, Director of
+   Brand Protection) plus a LinkedIn-biased search and a leadership-page
+   search - all in a single call either way. Do NOT call search_web
+   repeatedly to hunt for a buyer yourself, that wastes requests find_buyer
+   already covers. Only use a name and title from
    its results if a result's snippet clearly and specifically names a real
    person currently in that role at this specific company - a title on a
    generic "leadership" or "about us" page counts, a vague mention or a person
@@ -802,6 +1123,35 @@ def build_agent():
     )
 
 
+def build_groq_agent():
+    """Fallback agent used only when Gemini's DAILY free-tier cap is hit and
+    GROQ_API_KEY is set - see the GROQ_API_KEY comment above for why this is
+    a fallback and not the default. Needs `pip install litellm`, which isn't
+    in this file's base requirements since most runs never touch this path."""
+    try:
+        from google.adk.models.lite_llm import LiteLlm
+    except ImportError:
+        raise RuntimeError(
+            "GROQ_API_KEY is set but the litellm package (needed for ADK's "
+            "LiteLlm model wrapper to talk to Groq) isn't installed. "
+            "Run: pip install litellm"
+        )
+    return Agent(
+        name="ip_signals_agent_groq_fallback",
+        model=LiteLlm(model=GROQ_FALLBACK_MODEL),
+        instruction=AGENT_INSTRUCTION,
+        tools=[search_web, find_buyer, search_companies_database, save_signal],
+    )
+
+
+# Sticky within this process: once Gemini's DAILY cap is confirmed hit, every
+# later call in this same run skips straight to Groq instead of wasting an
+# attempt (and the wait for its retry delay) re-discovering the same daily
+# cap on the next company. Deliberately a plain module-level flag, not
+# per-company state - the daily cap is global to the API key, not per company.
+_daily_quota_exhausted = False
+
+
 def _extract_retry_delay_seconds(exc, default=30.0):
     """Gemini's 429 responses include a RetryInfo block telling you exactly
     how long to wait - use it when present instead of guessing."""
@@ -818,7 +1168,30 @@ def _extract_retry_delay_seconds(exc, default=30.0):
     return default
 
 
+def _is_daily_quota_error(exc):
+    """Distinguishes Gemini's per-DAY free-tier cap (GenerateRequestsPerDay...,
+    resets at midnight Pacific, NOT fixable by waiting a bit) from the
+    per-MINUTE cap (fixable by a short wait - already handled by the retry
+    loop below without needing this function). Checks Google's QuotaFailure
+    detail for a per-day quota id first, since that's an exact answer; falls
+    back to "the suggested retry delay is implausibly long for a per-minute
+    cap" as a heuristic if that detail isn't present."""
+    try:
+        details = getattr(exc, "details", None)
+        error = details.get("error", details) if isinstance(details, dict) else {}
+        for d in error.get("details", []) if isinstance(error, dict) else []:
+            if str(d.get("@type", "")).endswith("QuotaFailure"):
+                for v in d.get("violations", []):
+                    quota_id = str(v.get("quotaId", "")) + str(v.get("quotaMetric", ""))
+                    if "PerDay" in quota_id:
+                        return True
+    except Exception:
+        pass
+    return _extract_retry_delay_seconds(exc, default=0) > 300
+
+
 async def run_agent_on_company(runner, session_service, app_name, company, max_retries=5):
+    global _daily_quota_exhausted
     domain = company["website"].replace("https://", "").replace("http://", "").strip("/").split("/")[0]
     location_bits = [b for b in [company.get("city"), company.get("state"), company.get("country")] if b]
     location = ", ".join(location_bits) if location_bits else "unknown"
@@ -846,6 +1219,19 @@ async def run_agent_on_company(runner, session_service, app_name, company, max_r
     )
     content = types.Content(role="user", parts=[types.Part(text=prompt)])
 
+    active_runner = runner
+    groq_runner = None  # built lazily, only if we actually need it
+
+    def _get_groq_runner():
+        nonlocal groq_runner
+        if groq_runner is None:
+            groq_runner = Runner(agent=build_groq_agent(), app_name=app_name, session_service=session_service)
+        return groq_runner
+
+    if _daily_quota_exhausted and GROQ_API_KEY:
+        print("  Gemini's daily cap was already hit earlier this run - using Groq for this company")
+        active_runner = _get_groq_runner()
+
     # Gemini's free tier is capped at 5 requests/minute, and a single company
     # can take several LLM round-trips (once per tool call), so 429
     # RESOURCE_EXHAUSTED is expected, not exceptional - retry with backoff
@@ -859,13 +1245,26 @@ async def run_agent_on_company(runner, session_service, app_name, company, max_r
         session = await session_service.create_session(app_name=app_name, user_id="pipeline")
         try:
             final_text = None
-            async for event in runner.run_async(user_id="pipeline", session_id=session.id, new_message=content):
+            async for event in active_runner.run_async(user_id="pipeline", session_id=session.id, new_message=content):
                 if event.is_final_response() and event.content and event.content.parts:
                     final_text = event.content.parts[0].text
             return final_text
         except Exception as e:
             is_quota_error = getattr(e, "code", None) == 429 or "RESOURCE_EXHAUSTED" in str(e)
-            if not is_quota_error or attempt == max_retries:
+            if not is_quota_error:
+                raise
+            if _is_daily_quota_error(e) and GROQ_API_KEY:
+                # Not a rate limit that fixes itself with a short wait - this
+                # is the unfixable-by-waiting daily cap, so switch model
+                # instead of sleeping. Marked sticky globally (see the
+                # `global` declaration at the top of this function) so the
+                # next company in this same run doesn't re-discover the cap.
+                if not _daily_quota_exhausted:
+                    print("  Gemini's daily free-tier cap hit - switching to Groq (GROQ_API_KEY is set) for the rest of this run...")
+                    _daily_quota_exhausted = True
+                active_runner = _get_groq_runner()
+                continue  # retry right away on Groq - no wait needed, this isn't a rate limit
+            if attempt == max_retries:
                 raise
             delay = _extract_retry_delay_seconds(e) + 3  # small buffer on top of Google's suggested delay
             print(f"  Gemini free-tier rate limit hit (attempt {attempt + 1}/{max_retries}) - waiting {delay:.0f}s...")
@@ -927,6 +1326,91 @@ async def run_discover_and_research(industry, employee_min, employee_max, countr
         time.sleep(12)  # space out companies - Gemini free tier is 5 requests/minute
 
 
+async def run_single_company(name, domain, industry="", employee_count=0, city="", state="", country="", keywords=""):
+    """Research and save exactly ONE company, built straight from CLI args -
+    not a CSV row, not a discovery/Supabase source. This is the entry point
+    for acting on one specific lead right after you've learned about it some
+    other way (e.g. you just saw a Google Alert mention this company) -
+    bypasses the CSV/discover/rescan loops entirely so you're not paying for
+    or waiting on a full pipeline run just to touch one company."""
+    company = {
+        "name": name,
+        "website": f"https://{domain}",
+        "industry": industry or None,
+        "employee_count": employee_count or None,
+        "city": city or None,
+        "state": state or None,
+        "country": country or None,
+        "keywords": keywords or None,
+    }
+    agent = build_agent()
+    session_service = InMemorySessionService()
+    app_name = "ip_signals"
+    runner = Runner(agent=agent, app_name=app_name, session_service=session_service)
+
+    print(f"--- {company['name']} ({domain}) ---")
+    result_text = await run_agent_on_company(runner, session_service, app_name, company)
+    print(f"  Agent's final response: {result_text}\n")
+    return result_text
+
+
+def _fetch_all_companies(limit=None):
+    """Every row currently in the companies table, oldest tier concerns
+    first isn't applied here on purpose - --rescan re-checks everyone,
+    including Tier 1s, since a signal can go stale or a named buyer can
+    leave, not just the companies still missing something."""
+    params = {"select": "*", "order": "name.asc"}
+    if limit:
+        params["limit"] = str(limit)
+    resp = requests.get(f"{SUPABASE_URL}/rest/v1/companies", headers=SUPABASE_HEADERS, params=params, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _company_row_to_dict(row):
+    """Supabase's companies row shape (domain, name, industry,
+    employee_count, hq_country, tier, buyer_*) isn't quite the same shape
+    run_agent_on_company expects (website, city, state, country, keywords) -
+    this bridges the two. Deliberately does NOT carry over the row's
+    existing buyer_name/buyer_title as a shortcut (the way CSV rows'
+    buyer_from_csv does) - --rescan's whole point is to let the agent
+    re-check whether that buyer is still there, not skip the check."""
+    return {
+        "name": row.get("name") or row["domain"],
+        "website": f"https://{row['domain']}",
+        "industry": row.get("industry"),
+        "employee_count": row.get("employee_count"),
+        "city": None,
+        "state": None,
+        "country": row.get("hq_country"),
+        "keywords": None,
+    }
+
+
+async def run_rescan(limit=None):
+    """Re-check companies already saved in Supabase for new signals or buyer
+    changes, instead of only ever researching each company once. Every
+    company still goes through the exact same run_agent_on_company flow as a
+    CSV/discover row, and save_signal's merge-duplicates upsert means a
+    re-scan updates the existing row rather than creating a duplicate."""
+    rows = _fetch_all_companies(limit=limit)
+    print(f"Re-scanning {len(rows)} companies already in Supabase\n")
+    if not rows:
+        return
+
+    agent = build_agent()
+    session_service = InMemorySessionService()
+    app_name = "ip_signals"
+    runner = Runner(agent=agent, app_name=app_name, session_service=session_service)
+
+    for row in rows:
+        company = _company_row_to_dict(row)
+        print(f"--- {company['name']} ({row['domain']}) - was Tier {row.get('tier')} ---")
+        result_text = await run_agent_on_company(runner, session_service, app_name, company)
+        print(f"  Agent's final response: {result_text}\n")
+        time.sleep(12)  # space out companies - Gemini free tier is 5 requests/minute
+
+
 async def run(csv_path, employee_min=None, employee_max=None, limit=None):
     companies = read_companies_from_csv(csv_path, employee_min=employee_min, employee_max=employee_max, limit=limit)
     print(f"Loaded {len(companies)} companies from {csv_path}\n")
@@ -957,7 +1441,51 @@ if __name__ == "__main__":
     parser.add_argument("--discover-employee-max", type=int, default=0)
     parser.add_argument("--discover-country", default="", help="Two-letter country code for --discover / --discover-research, e.g. 'US'")
     parser.add_argument("--discover-limit", type=int, default=5, help="Max candidates to fully research with --discover-research (keeps API usage bounded)")
+    parser.add_argument("--deliver", action="store_true", help="Lead delivery digest: report companies not yet delivered, grouped by tier with their signal/buyer evidence, then mark them delivered - no Gemini/SerpApi calls, only needs Supabase env vars")
+    parser.add_argument("--deliver-output", default=None, help="[--deliver] Also write the digest text to this file path")
+    parser.add_argument("--deliver-dry-run", action="store_true", help="[--deliver] Print the digest but don't mark companies as delivered - safe to re-run")
+    parser.add_argument("--company", default=None, help="Research exactly ONE company by name - use with --domain. Bypasses CSV/discover/rescan entirely, e.g. right after seeing a Google Alert mention this company.")
+    parser.add_argument("--domain", default=None, help="[--company] the company's website domain, e.g. 'acme.com'")
+    parser.add_argument("--company-industry", default="", help="[--company] optional industry")
+    parser.add_argument("--company-employee-count", type=int, default=0, help="[--company] optional employee count")
+    parser.add_argument("--company-city", default="", help="[--company] optional HQ city")
+    parser.add_argument("--company-state", default="", help="[--company] optional HQ state")
+    parser.add_argument("--company-country", default="", help="[--company] optional HQ country")
+    parser.add_argument("--company-keywords", default="", help="[--company] optional free-text keywords, same as Apollo's Keywords column")
+    parser.add_argument("--rescan", action="store_true", help="Re-check every company already saved in Supabase for new signals or buyer changes - same per-company cost as CSV/discover, just a different source of companies")
+    parser.add_argument("--rescan-limit", type=int, default=None, help="[--rescan] cap how many saved companies to re-check this run (keeps API usage bounded)")
     args = parser.parse_args()
+
+    if args.company:
+        # Needs the full env var set - this path calls search_web/find_buyer
+        # and save_signal for real, same as any other research path.
+        if not args.domain:
+            sys.exit("--company requires --domain too, e.g. --company 'Acme Corp' --domain acme.com")
+        _require_env_vars()
+        asyncio.run(run_single_company(
+            name=args.company,
+            domain=args.domain,
+            industry=args.company_industry,
+            employee_count=args.company_employee_count,
+            city=args.company_city,
+            state=args.company_state,
+            country=args.company_country,
+            keywords=args.company_keywords,
+        ))
+        sys.exit(0)
+
+    if args.rescan:
+        _require_env_vars()
+        asyncio.run(run_rescan(limit=args.rescan_limit))
+        sys.exit(0)
+
+    if args.deliver:
+        # Only needs Supabase - no Gemini/SerpApi calls in this path.
+        for name, val in [("SUPABASE_URL", SUPABASE_URL), ("SUPABASE_SERVICE_KEY", SUPABASE_SERVICE_KEY)]:
+            if not val:
+                sys.exit(f"Missing environment variable: {name}. Set it in this terminal before running.")
+        run_deliver(output_path=args.deliver_output, dry_run=args.deliver_dry_run)
+        sys.exit(0)
 
     if args.discover:
         # Only needs GOOGLE_API_KEY (for the agent's model) - not the full
