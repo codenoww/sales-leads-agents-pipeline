@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>IP Signals — Leads</title>
+<style>
+  :root {
+    color-scheme: light;
+    --navy: #14213d;
+    --teal: #1f9d8f;
+    --teal-bg: #e3f5f0;
+    --amber: #c9932b;
+    --amber-bg: #fbf1de;
+    --red: #b3452c;
+    --red-bg: #fbe7e1;
+    --gray: #6b7280;
+    --border: #e5e7eb;
+    --bg: #f7f8fa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: #1a1a1a; }
+  header { background: var(--navy); color: white; padding: 28px 28px 22px; }
+  header h1 { margin: 0 0 4px; font-size: 22px; font-weight: 700; }
+  header p { margin: 0; color: #b8c2d9; font-size: 13px; }
+  nav.tabs { display: flex; gap: 4px; padding: 0 28px; background: var(--navy); }
+  nav.tabs button { background: transparent; border: none; color: #b8c2d9; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; border-radius: 8px 8px 0 0; }
+  nav.tabs button.active { background: var(--bg); color: var(--navy); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .stats { display: flex; gap: 12px; padding: 18px 28px 0; flex-wrap: wrap; }
+  .stat-card { background: white; border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; min-width: 110px; flex: 1; }
+  .stat-card .n { font-size: 24px; font-weight: 700; color: var(--navy); }
+  .stat-card .l { font-size: 12px; color: var(--gray); margin-top: 2px; }
+  .stat-card.tier1 .n { color: var(--teal); }
+  .stat-card.tier2 .n { color: var(--amber); }
+  .controls { display: flex; gap: 10px; align-items: center; padding: 16px 28px 0; flex-wrap: wrap; }
+  #search { flex: 1; min-width: 200px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+  .tier-filter { display: flex; gap: 6px; }
+  .tier-filter button { border: 1px solid var(--border); background: white; border-radius: 8px; padding: 7px 12px; font-size: 12px; cursor: pointer; color: #3f3f46; }
+  .tier-filter button.active { background: var(--navy); color: white; border-color: var(--navy); }
+  .container { padding: 16px 28px 40px; }
+  .status { font-size: 13px; color: var(--gray); padding: 4px 0 12px; }
+  .lead-card { background: white; border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 10px; }
+  .lead-card.tier-1 { border-left-color: var(--teal); }
+  .lead-card.tier-2 { border-left-color: var(--amber); }
+  .lead-card.tier-3 { border-left-color: var(--border); }
+  .lead-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .lead-name { font-size: 15px; font-weight: 700; color: var(--navy); }
+  .lead-meta { font-size: 12px; color: var(--gray); margin-top: 2px; }
+  .badges { display: flex; gap: 6px; flex-shrink: 0; }
+  .badge { font-size: 11px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+  .badge.tier-1 { background: var(--teal-bg); color: var(--teal); }
+  .badge.tier-2 { background: var(--amber-bg); color: var(--amber); }
+  .badge.tier-3 { background: #f0f1f3; color: var(--gray); }
+  .badge.delivered { background: var(--teal-bg); color: var(--teal); }
+  .badge.pending { background: #f0f1f3; color: var(--gray); }
+  .lead-body { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .lead-body { grid-template-columns: 1fr; } }
+  .field-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--gray); font-weight: 600; margin-bottom: 3px; }
+  .field-value { font-size: 13px; color: #1a1a1a; line-height: 1.5; }
+  .field-value.quote { font-style: italic; color: #3f3f46; }
+  .field-value a { color: var(--teal); text-decoration: none; }
+  .field-value a:hover { text-decoration: underline; }
+  .empty-state { text-align: center; padding: 60px 20px; color: var(--gray); }
+  .error-box { background: var(--red-bg); color: var(--red); border-radius: 8px; padding: 14px 16px; font-size: 13px; margin: 16px 28px; }
+  .note-card { background: white; border: 1px solid var(--border); border-radius: 10px; padding: 20px 22px; margin: 20px 28px 0; }
+  .note-card h2 { margin: 0 0 4px; font-size: 15px; color: var(--navy); }
+  .note-card p { margin: 0; font-size: 12px; color: var(--gray); line-height: 1.6; }
+  .runs-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 20px 28px 0; }
+  .runs-row select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; min-width: 260px; }
+  .steps-board { display: flex; gap: 14px; overflow-x: auto; padding: 16px 28px 40px; }
+  .step-column { background: white; border: 1px solid var(--border); border-radius: 10px; min-width: 240px; flex-shrink: 0; padding: 14px 16px; }
+  .step-column h3 { margin: 0 0 2px; font-size: 13px; color: var(--navy); }
+  .step-column .domain { font-size: 11px; color: var(--gray); margin-bottom: 10px; }
+  .step-item { display: flex; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 12px; }
+  .step-item:first-child { border-top: none; }
+  .step-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--gray); margin-top: 4px; flex-shrink: 0; }
+  .step-dot.completed { background: var(--teal); }
+  .step-dot.skipped { background: var(--red); }
+  .step-dot.search_web, .step-dot.find_buyer { background: var(--amber); }
+  .step-dot.save_signal { background: var(--navy); }
+  .step-text .step-name { font-weight: 600; color: #1a1a1a; }
+  .step-text .step-time { color: var(--gray); font-size: 10.5px; }
+  .step-text .step-detail { color: #3f3f46; font-size: 11px; margin-top: 1px; word-break: break-word; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>IP Signals</h1>
+  <p>Read-only public view — reads directly from Supabase, refreshes on reload.</p>
+</header>
+
+<nav class="tabs">
+  <button class="active" data-tab="leads">Leads</button>
+  <button data-tab="run">Live Runs</button>
+</nav>
+
+<div id="tab-leads" class="tab-panel active">
+  <div class="stats" id="stats"></div>
+  <div class="controls">
+    <input id="search" type="text" placeholder="Search by company name or domain..." />
+    <div class="tier-filter" id="tierFilter">
+      <button data-tier="all" class="active">All</button>
+      <button data-tier="1">Tier 1</button>
+      <button data-tier="2">Tier 2</button>
+      <button data-tier="3">Tier 3</button>
+    </div>
+  </div>
+  <div class="container">
+    <div class="status" id="status">Loading...</div>
+    <div id="leadsList"></div>
+  </div>
+</div>
+
+<div id="tab-run" class="tab-panel">
+  <div class="note-card">
+    <h2>Runs are triggered from GitHub Actions</h2>
+    <p>This page only watches — start a run from the repo's Actions tab ("IP Signals - scheduled pipeline run" → Run workflow). Every run logs its steps here live, per company, as they complete.</p>
+  </div>
+  <div class="runs-row">
+    <label style="font-size:13px; color:var(--gray);">Watch run:</label>
+    <select id="runSelect"><option>Loading runs...</option></select>
+  </div>
+  <div class="steps-board" id="stepsBoard"></div>
+</div>
+
+<script>
+// Read-only anon key — RLS policies on companies/signals/pipeline_events
+// grant SELECT only to the anon role, no write access, so this key is safe
+// to ship in a public static page. All writes still go through the
+// pipeline's SUPABASE_SERVICE_KEY, which never appears client-side.
+const SUPABASE_URL = "https://ghpyjiqwzbsxwxcdcumt.supabase.co";
+const ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdocHlqaXF3emJzeHd4Y2RjdW10Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQ4MDYwMjEsImV4cCI6MjEwMDM4MjAyMX0.3UQ2X8v29YzU1xafia8NAZm9dYRyircR8v1sMOYpm40";
+const HEADERS = { apikey: ANON_KEY, Authorization: "Bearer " + ANON_KEY };
+
+async function fetchAll(table, select) {
+  const rows = [];
+  let offset = 0;
+  const pageSize = 1000;
+  while (true) {
+    const url = `${SUPABASE_URL}/rest/v1/${table}?select=${encodeURIComponent(select)}&limit=${pageSize}&offset=${offset}`;
+    const resp = await fetch(url, { headers: HEADERS });
+    if (!resp.ok) throw new Error(`${table} fetch failed: ${resp.status} ${await resp.text()}`);
+    const page = await resp.json();
+    rows.push(...page);
+    if (page.length < pageSize) break;
+    offset += pageSize;
+  }
+  return rows;
+}
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+
+/* ---------- Tabs ---------- */
+document.querySelectorAll("nav.tabs button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("nav.tabs button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+/* ---------- Leads tab ---------- */
+let allLeads = [];
+let currentTier = "all";
+
+function tierLabel(tier) {
+  if (tier === 1) return "Tier 1 - Priority";
+  if (tier === 2) return "Tier 2 - Warm";
+  if (tier === 3) return "Tier 3 - Watch";
+  return "Unscored";
+}
+
+function bestSignalByDomain(signals) {
+  const best = {};
+  for (const s of signals) {
+    const d = s.company_domain;
+    if (!d) continue;
+    const key = [!!s.signal_found, s.confidence || 0, s.id || 0];
+    const cur = best[d];
+    if (!cur || key[0] > cur.key[0] || (key[0] === cur.key[0] && key[1] > cur.key[1]) || (key[0] === cur.key[0] && key[1] === cur.key[1] && key[2] > cur.key[2])) {
+      best[d] = { key, s };
+    }
+  }
+  const out = {};
+  for (const d in best) out[d] = best[d].s;
+  return out;
+}
+
+function latestByDomain(companies) {
+  const latest = {};
+  for (const c of companies) {
+    const d = c.domain;
+    if (!d) continue;
+    const existing = latest[d];
+    if (!existing || (c.last_checked || "") >= (existing.last_checked || "")) latest[d] = c;
+  }
+  return latest;
+}
+
+async function loadLeads() {
+  const statusEl = document.getElementById("status");
+  try {
+    const [companies, signals] = await Promise.all([
+      fetchAll("companies", "*"),
+      fetchAll("signals", "*"),
+    ]);
+    const byDomain = latestByDomain(companies);
+    const sigByDomain = bestSignalByDomain(signals);
+    allLeads = Object.keys(byDomain).map(domain => {
+      const c = byDomain[domain];
+      const s = sigByDomain[domain] || {};
+      return { ...c, domain, signal_found: s.signal_found, type: s.type, quote: s.quote, source_url: s.source_url };
+    }).sort((a, b) => (a.tier ?? 99) - (b.tier ?? 99) || (b.last_checked || "").localeCompare(a.last_checked || ""));
+    renderStats(allLeads);
+    renderLeads();
+  } catch (err) {
+    statusEl.textContent = "";
+    const box = el("div", "error-box", "Couldn't load leads from Supabase: " + err.message);
+    document.getElementById("leadsList").innerHTML = "";
+    document.getElementById("leadsList").appendChild(box);
+  }
+}
+
+function renderStats(leads) {
+  const statsEl = document.getElementById("stats");
+  statsEl.innerHTML = "";
+  const total = leads.length;
+  const t1 = leads.filter(l => l.tier === 1).length;
+  const t2 = leads.filter(l => l.tier === 2).length;
+  const t3 = leads.filter(l => l.tier === 3).length;
+  const delivered = leads.filter(l => l.delivered).length;
+  [
+    { n: total, l: "Total companies", cls: "" },
+    { n: t1, l: "Tier 1", cls: "tier1" },
+    { n: t2, l: "Tier 2", cls: "tier2" },
+    { n: t3, l: "Tier 3", cls: "" },
+    { n: delivered, l: "Delivered", cls: "" },
+  ].forEach(c => {
+    const card = el("div", "stat-card" + (c.cls ? " " + c.cls : ""));
+    card.appendChild(el("div", "n", String(c.n)));
+    card.appendChild(el("div", "l", c.l));
+    statsEl.appendChild(card);
+  });
+}
+
+function renderLeads() {
+  const listEl = document.getElementById("leadsList");
+  const statusEl = document.getElementById("status");
+  const searchTerm = document.getElementById("search").value.trim().toLowerCase();
+  let filtered = allLeads;
+  if (currentTier !== "all") filtered = filtered.filter(l => String(l.tier) === currentTier);
+  if (searchTerm) {
+    filtered = filtered.filter(l => (l.name || "").toLowerCase().includes(searchTerm) || (l.domain || "").toLowerCase().includes(searchTerm));
+  }
+  statusEl.textContent = `Showing ${filtered.length} of ${allLeads.length} companies`;
+  listEl.innerHTML = "";
+  if (filtered.length === 0) {
+    listEl.appendChild(el("div", "empty-state", "No companies match this filter."));
+    return;
+  }
+  filtered.forEach(lead => {
+    const tier = lead.tier;
+    const card = el("div", `lead-card tier-${tier || 3}`);
+    const top = el("div", "lead-top");
+    const nameBlock = el("div");
+    nameBlock.appendChild(el("div", "lead-name", lead.name || lead.domain));
+    const metaParts = [lead.domain, lead.industry, lead.employee_count ? `${lead.employee_count} employees` : null].filter(Boolean);
+    nameBlock.appendChild(el("div", "lead-meta", metaParts.join(" · ")));
+    top.appendChild(nameBlock);
+    const badges = el("div", "badges");
+    badges.appendChild(el("span", `badge tier-${tier || 3}`, tierLabel(tier)));
+    badges.appendChild(el("span", `badge ${lead.delivered ? "delivered" : "pending"}`, lead.delivered ? "Delivered" : "Not delivered"));
+    top.appendChild(badges);
+    card.appendChild(top);
+
+    const body = el("div", "lead-body");
+    const signalCol = el("div");
+    signalCol.appendChild(el("div", "field-label", "Trigger signal"));
+    if (lead.signal_found) {
+      const sv = el("div", "field-value");
+      sv.appendChild(document.createTextNode(`${lead.type || "signal"} — `));
+      if (lead.quote) sv.appendChild(el("span", "quote", `"${lead.quote}"`));
+      signalCol.appendChild(sv);
+      if (lead.source_url) {
+        const link = el("a", null, "Source");
+        link.href = lead.source_url; link.target = "_blank"; link.rel = "noopener noreferrer";
+        const wrap = el("div", "field-value"); wrap.appendChild(link);
+        signalCol.appendChild(wrap);
+      }
+    } else {
+      signalCol.appendChild(el("div", "field-value", "None found yet"));
+    }
+    body.appendChild(signalCol);
+
+    const buyerCol = el("div");
+    buyerCol.appendChild(el("div", "field-label", "Named buyer"));
+    if (lead.buyer_name) {
+      buyerCol.appendChild(el("div", "field-value", `${lead.buyer_name}${lead.buyer_title ? " — " + lead.buyer_title : ""}`));
+      if (lead.buyer_email) {
+        const conf = lead.buyer_email_confidence != null ? ` (${lead.buyer_email_confidence}% confidence)` : "";
+        const link = el("a", null, lead.buyer_email);
+        link.href = "mailto:" + lead.buyer_email;
+        const wrap = el("div", "field-value"); wrap.appendChild(link); wrap.appendChild(document.createTextNode(conf));
+        buyerCol.appendChild(wrap);
+      }
+      if (lead.buyer_linkedin_url) {
+        const link = el("a", null, "LinkedIn");
+        link.href = lead.buyer_linkedin_url; link.target = "_blank"; link.rel = "noopener noreferrer";
+        const wrap = el("div", "field-value"); wrap.appendChild(link);
+        buyerCol.appendChild(wrap);
+      }
+    } else {
+      buyerCol.appendChild(el("div", "field-value", "None found yet"));
+    }
+    body.appendChild(buyerCol);
+    card.appendChild(body);
+    listEl.appendChild(card);
+  });
+}
+
+document.getElementById("search").addEventListener("input", renderLeads);
+document.getElementById("tierFilter").addEventListener("click", (e) => {
+  if (e.target.tagName !== "BUTTON") return;
+  document.querySelectorAll("#tierFilter button").forEach(b => b.classList.remove("active"));
+  e.target.classList.add("active");
+  currentTier = e.target.dataset.tier;
+  renderLeads();
+});
+
+/* ---------- Live Runs tab ---------- */
+function timeAgo(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+async function loadRuns() {
+  const select = document.getElementById("runSelect");
+  try {
+    const events = await fetchAll("pipeline_events", "run_id,company,domain,step,detail,created_at");
+    const byRun = {};
+    events.forEach(ev => {
+      if (!ev.run_id) return;
+      if (!byRun[ev.run_id]) byRun[ev.run_id] = { started_at: ev.created_at, last_event: ev.created_at, companies: new Set() };
+      const r = byRun[ev.run_id];
+      if (ev.created_at < r.started_at) r.started_at = ev.created_at;
+      if (ev.created_at > r.last_event) r.last_event = ev.created_at;
+      r.companies.add(ev.company || ev.domain);
+    });
+    const runs = Object.keys(byRun)
+      .map(run_id => ({ run_id, ...byRun[run_id], companies: byRun[run_id].companies.size }))
+      .sort((a, b) => b.started_at.localeCompare(a.started_at))
+      .slice(0, 15);
+    select.innerHTML = "";
+    if (!runs.length) {
+      select.innerHTML = "<option>No runs logged yet</option>";
+      return;
+    }
+    runs.forEach(r => {
+      const opt = document.createElement("option");
+      opt.value = r.run_id;
+      opt.textContent = `${r.run_id} — ${r.companies} companies — last event ${timeAgo(r.last_event)}`;
+      select.appendChild(opt);
+    });
+    window._allPipelineEvents = events;
+    await loadSteps(runs[0].run_id);
+  } catch (err) {
+    select.innerHTML = "";
+    select.appendChild(el("option", null, "Couldn't load runs: " + err.message));
+  }
+}
+
+document.getElementById("runSelect").addEventListener("change", (e) => {
+  if (e.target.value) loadSteps(e.target.value);
+});
+
+async function loadSteps(runId) {
+  const board = document.getElementById("stepsBoard");
+  board.innerHTML = "";
+  try {
+    const events = (window._allPipelineEvents || []).filter(ev => ev.run_id === runId);
+    if (!events.length) {
+      board.appendChild(el("div", "empty-state", "No events yet for this run."));
+      return;
+    }
+    const byCompany = {};
+    events.forEach(ev => {
+      const key = ev.company || ev.domain || "unknown";
+      if (!byCompany[key]) byCompany[key] = { domain: ev.domain, events: [] };
+      byCompany[key].events.push(ev);
+    });
+    Object.keys(byCompany).forEach(company => {
+      const data = byCompany[company];
+      data.events.sort((a, b) => a.created_at.localeCompare(b.created_at));
+      const col = el("div", "step-column");
+      col.appendChild(el("h3", null, company));
+      col.appendChild(el("div", "domain", data.domain || ""));
+      data.events.forEach(ev => {
+        const item = el("div", "step-item");
+        item.appendChild(el("div", `step-dot ${ev.step || ""}`));
+        const textWrap = el("div", "step-text");
+        const nameLine = el("div");
+        nameLine.appendChild(el("span", "step-name", ev.step || "event"));
+        nameLine.appendChild(document.createTextNode("  "));
+        nameLine.appendChild(el("span", "step-time", timeAgo(ev.created_at)));
+        textWrap.appendChild(nameLine);
+        if (ev.detail) textWrap.appendChild(el("div", "step-detail", ev.detail.slice(0, 160)));
+        item.appendChild(textWrap);
+        col.appendChild(item);
+      });
+      board.appendChild(col);
+    });
+  } catch (err) {
+    board.innerHTML = "";
+    board.appendChild(el("div", "error-box", "Couldn't load steps: " + err.message));
+  }
+}
+
+loadLeads();
+loadRuns();
+</script>
+
+</body>
+</html>
